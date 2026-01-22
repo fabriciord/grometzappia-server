@@ -1,0 +1,644 @@
+const express = require('express');
+const { body, query, param, validationResult } = require('express-validator');
+const Contact = require('../models/Contact');
+const auth = require('../middleware/auth');
+const router = express.Router();
+
+// Middleware de validação
+const handleValidationErrors = (req, res, next) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({
+      success: false,
+      message: 'Dados inválidos',
+      errors: errors.array()
+    });
+  }
+  next();
+};
+
+// @route   GET /api/crm/leads
+// @desc    Obter todos os leads com filtros
+// @access  Private
+router.get('/leads', 
+  auth,
+  query('stage').optional().isIn(['new', 'contacted', 'qualified', 'proposal', 'negotiation', 'closed_won', 'closed_lost']),
+  query('status').optional().isIn(['active', 'inactive', 'blocked', 'converted']),
+  query('assignedTo').optional().isMongoId(),
+  query('page').optional().isInt({ min: 1 }),
+  query('limit').optional().isInt({ min: 1, max: 100 }),
+  query('search').optional().isLength({ min: 1, max: 100 }),
+  query('sortBy').optional().isIn(['createdAt', 'updatedAt', 'name', 'scoring.totalScore', 'estimatedValue']),
+  query('sortOrder').optional().isIn(['asc', 'desc']),
+  handleValidationErrors, 
+  async (req, res) => {
+  try {
+    const {
+      stage,
+      status = 'active',
+      assignedTo,
+      page = 1,
+      limit = 20,
+      search,
+      sortBy = 'createdAt',
+      sortOrder = 'desc',
+      tags,
+      source,
+      minScore,
+      maxScore
+    } = req.query;
+
+    // Construir filtros
+    const filters = { status };
+    
+    if (stage) filters.stage = stage;
+    if (assignedTo) {
+      filters.assignedTo = assignedTo;
+    } else {
+      // Se não especificado, mostrar apenas leads do usuário atual
+      filters.assignedTo = req.user._id;
+    }
+    
+    if (search) {
+      filters.$or = [
+        { name: { $regex: search, $options: 'i' } },
+        { company: { $regex: search, $options: 'i' } },
+        { email: { $regex: search, $options: 'i' } },
+        { phone: { $regex: search, $options: 'i' } }
+      ];
+    }
+    
+    if (tags) {
+      filters.tags = { $in: Array.isArray(tags) ? tags : [tags] };
+    }
+    
+    if (source) filters.source = source;
+    
+    if (minScore || maxScore) {
+      filters['scoring.totalScore'] = {};
+      if (minScore) filters['scoring.totalScore'].$gte = parseInt(minScore);
+      if (maxScore) filters['scoring.totalScore'].$lte = parseInt(maxScore);
+    }
+
+    // Construir ordenação
+    const sort = {};
+    sort[sortBy] = sortOrder === 'asc' ? 1 : -1;
+
+    // Executar consulta com paginação
+    const skip = (page - 1) * limit;
+    
+    const [leads, total] = await Promise.all([
+      Lead.find(filters)
+        .populate('assignedTo', 'name email')
+        .populate('createdBy', 'name email')
+        .populate('contactId', 'name phone')
+        .sort(sort)
+        .skip(skip)
+        .limit(parseInt(limit))
+        .lean(),
+      Lead.countDocuments(filters)
+    ]);
+
+    res.json({
+      success: true,
+      data: {
+        leads,
+        pagination: {
+          current: parseInt(page),
+          pages: Math.ceil(total / limit),
+          total,
+          hasNext: skip + limit < total,
+          hasPrev: page > 1
+        }
+      }
+    });
+  } catch (error) {
+    console.error('Erro ao buscar leads:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Erro interno do servidor'
+    });
+  }
+});
+
+// @route   GET /api/crm/leads/kanban
+// @desc    Obter leads organizados por estágio para view Kanban
+// @access  Private
+router.get('/leads/kanban', auth, async (req, res) => {
+  try {
+    const { assignedTo } = req.query;
+    
+    const filters = { 
+      status: 'active',
+      assignedTo: assignedTo || req.user._id
+    };
+
+    const pipeline = [
+      { $match: filters },
+      { $group: {
+        _id: '$stage',
+        leads: { $push: {
+          _id: '$_id',
+          name: '$name',
+          company: '$company',
+          estimatedValue: '$estimatedValue',
+          scoring: '$scoring',
+          tags: '$tags',
+          lastContact: '$engagement.lastContact',
+          createdAt: '$createdAt',
+          timeInCurrentStage: '$timeInCurrentStage'
+        }},
+        count: { $sum: 1 },
+        totalValue: { $sum: '$estimatedValue' },
+        avgScore: { $avg: '$scoring.totalScore' }
+      }},
+      { $sort: { '_id': 1 } }
+    ];
+
+    const results = await Lead.aggregate(pipeline);
+    
+    // Organizar por estágios
+    const stages = {
+      new: { name: 'Novos', leads: [], count: 0, totalValue: 0, avgScore: 0 },
+      contacted: { name: 'Contatados', leads: [], count: 0, totalValue: 0, avgScore: 0 },
+      qualified: { name: 'Qualificados', leads: [], count: 0, totalValue: 0, avgScore: 0 },
+      proposal: { name: 'Proposta', leads: [], count: 0, totalValue: 0, avgScore: 0 },
+      negotiation: { name: 'Negociação', leads: [], count: 0, totalValue: 0, avgScore: 0 },
+      closed_won: { name: 'Fechados', leads: [], count: 0, totalValue: 0, avgScore: 0 },
+      closed_lost: { name: 'Perdidos', leads: [], count: 0, totalValue: 0, avgScore: 0 }
+    };
+
+    results.forEach(stage => {
+      if (stages[stage._id]) {
+        stages[stage._id].leads = stage.leads;
+        stages[stage._id].count = stage.count;
+        stages[stage._id].totalValue = stage.totalValue;
+        stages[stage._id].avgScore = Math.round(stage.avgScore || 0);
+      }
+    });
+
+    res.json({
+      success: true,
+      data: { stages }
+    });
+  } catch (error) {
+    console.error('Erro ao buscar dados do kanban:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Erro interno do servidor'
+    });
+  }
+});
+
+// @route   POST /api/crm/leads
+// @desc    Criar novo lead
+// @access  Private
+router.post('/leads', [
+  auth,
+  body('name').trim().isLength({ min: 2, max: 100 }).withMessage('Nome deve ter entre 2 e 100 caracteres'),
+  body('phone').trim().isLength({ min: 10, max: 20 }).withMessage('Telefone inválido'),
+  body('whatsappNumber').trim().isLength({ min: 10, max: 20 }).withMessage('WhatsApp inválido'),
+  body('email').optional().isEmail().withMessage('Email inválido'),
+  body('company').optional().trim().isLength({ max: 100 }),
+  body('estimatedValue').optional().isFloat({ min: 0 }),
+  body('stage').optional().isIn(['new', 'contacted', 'qualified', 'proposal', 'negotiation']),
+  body('tags').optional().isArray(),
+  body('source').optional().isIn(['whatsapp', 'website', 'referral', 'social_media', 'email_campaign', 'cold_outreach', 'event', 'other'])
+], handleValidationErrors, async (req, res) => {
+  try {
+    const leadData = {
+      ...req.body,
+      createdBy: req.user._id,
+      assignedTo: req.body.assignedTo || req.user._id
+    };
+
+    // Verificar se já existe lead com este WhatsApp
+    const existingLead = await Lead.findOne({ 
+      whatsappNumber: leadData.whatsappNumber,
+      status: { $ne: 'inactive' }
+    });
+
+    if (existingLead) {
+      return res.status(400).json({
+        success: false,
+        message: 'Já existe um lead ativo com este número do WhatsApp'
+      });
+    }
+
+    // Tentar vincular a um contato existente
+    const contact = await Contact.findOne({ phone: leadData.phone });
+    if (contact) {
+      leadData.contactId = contact._id;
+    }
+
+    const lead = new Lead(leadData);
+    
+    // Calcular pontuação inicial
+    lead.calculateLeadScore();
+    
+    // Adicionar atividade de criação
+    lead.activities.push({
+      type: 'created',
+      description: 'Lead criado no sistema',
+      performedBy: req.user._id
+    });
+
+    await lead.save();
+
+    await lead.populate([
+      { path: 'assignedTo', select: 'name email' },
+      { path: 'createdBy', select: 'name email' },
+      { path: 'contactId', select: 'name phone' }
+    ]);
+
+    res.status(201).json({
+      success: true,
+      message: 'Lead criado com sucesso',
+      data: { lead }
+    });
+  } catch (error) {
+    console.error('Erro ao criar lead:', error);
+    if (error.code === 11000) {
+      return res.status(400).json({
+        success: false,
+        message: 'WhatsApp já cadastrado para outro lead'
+      });
+    }
+    res.status(500).json({
+      success: false,
+      message: 'Erro interno do servidor'
+    });
+  }
+});
+
+// @route   GET /api/crm/leads/:id
+// @desc    Obter detalhes de um lead
+// @access  Private
+router.get('/leads/:id', [
+  auth,
+  param('id').isMongoId().withMessage('ID inválido')
+], handleValidationErrors, async (req, res) => {
+  try {
+    const lead = await Lead.findById(req.params.id)
+      .populate('assignedTo', 'name email avatar')
+      .populate('createdBy', 'name email')
+      .populate('contactId', 'name phone email')
+      .populate('activities.performedBy', 'name email')
+      .populate('notes.createdBy', 'name email');
+
+    if (!lead) {
+      return res.status(404).json({
+        success: false,
+        message: 'Lead não encontrado'
+      });
+    }
+
+    // Verificar permissão
+    if (lead.assignedTo.toString() !== req.user._id.toString() && 
+        lead.createdBy.toString() !== req.user._id.toString()) {
+      return res.status(403).json({
+        success: false,
+        message: 'Acesso negado'
+      });
+    }
+
+    res.json({
+      success: true,
+      data: { lead }
+    });
+  } catch (error) {
+    console.error('Erro ao buscar lead:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Erro interno do servidor'
+    });
+  }
+});
+
+// @route   PUT /api/crm/leads/:id
+// @desc    Atualizar lead
+// @access  Private
+router.put('/leads/:id', [
+  auth,
+  param('id').isMongoId().withMessage('ID inválido'),
+  body('name').optional().trim().isLength({ min: 2, max: 100 }),
+  body('email').optional().isEmail(),
+  body('company').optional().trim().isLength({ max: 100 }),
+  body('estimatedValue').optional().isFloat({ min: 0 }),
+  body('tags').optional().isArray()
+], handleValidationErrors, async (req, res) => {
+  try {
+    const lead = await Lead.findById(req.params.id);
+
+    if (!lead) {
+      return res.status(404).json({
+        success: false,
+        message: 'Lead não encontrado'
+      });
+    }
+
+    // Verificar permissão
+    if (lead.assignedTo.toString() !== req.user._id.toString()) {
+      return res.status(403).json({
+        success: false,
+        message: 'Acesso negado'
+      });
+    }
+
+    // Campos que não podem ser alterados diretamente
+    const { stage, status, scoring, activities, ...updateData } = req.body;
+
+    Object.assign(lead, updateData);
+    lead.calculateLeadScore();
+
+    await lead.save();
+
+    await lead.populate([
+      { path: 'assignedTo', select: 'name email' },
+      { path: 'createdBy', select: 'name email' }
+    ]);
+
+    res.json({
+      success: true,
+      message: 'Lead atualizado com sucesso',
+      data: { lead }
+    });
+  } catch (error) {
+    console.error('Erro ao atualizar lead:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Erro interno do servidor'
+    });
+  }
+});
+
+// @route   PUT /api/crm/leads/:id/stage
+// @desc    Mover lead para outro estágio
+// @access  Private
+router.put('/leads/:id/stage', [
+  auth,
+  param('id').isMongoId().withMessage('ID inválido'),
+  body('stage').isIn(['new', 'contacted', 'qualified', 'proposal', 'negotiation', 'closed_won', 'closed_lost']),
+  body('reason').optional().trim().isLength({ max: 200 })
+], handleValidationErrors, async (req, res) => {
+  try {
+    const { stage, reason } = req.body;
+    
+    const lead = await Lead.findById(req.params.id);
+
+    if (!lead) {
+      return res.status(404).json({
+        success: false,
+        message: 'Lead não encontrado'
+      });
+    }
+
+    // Verificar permissão
+    if (lead.assignedTo.toString() !== req.user._id.toString()) {
+      return res.status(403).json({
+        success: false,
+        message: 'Acesso negado'
+      });
+    }
+
+    await lead.moveToStage(stage, req.user._id, reason);
+
+    res.json({
+      success: true,
+      message: `Lead movido para ${stage}`,
+      data: { lead }
+    });
+  } catch (error) {
+    console.error('Erro ao mover lead:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Erro interno do servidor'
+    });
+  }
+});
+
+// @route   POST /api/crm/leads/:id/notes
+// @desc    Adicionar nota ao lead
+// @access  Private
+router.post('/leads/:id/notes', [
+  auth,
+  param('id').isMongoId().withMessage('ID inválido'),
+  body('content').trim().isLength({ min: 1, max: 1000 }).withMessage('Nota deve ter entre 1 e 1000 caracteres'),
+  body('isPrivate').optional().isBoolean()
+], handleValidationErrors, async (req, res) => {
+  try {
+    const { content, isPrivate = false } = req.body;
+    
+    const lead = await Lead.findById(req.params.id);
+
+    if (!lead) {
+      return res.status(404).json({
+        success: false,
+        message: 'Lead não encontrado'
+      });
+    }
+
+    await lead.addNote(content, req.user._id, isPrivate);
+
+    res.json({
+      success: true,
+      message: 'Nota adicionada com sucesso'
+    });
+  } catch (error) {
+    console.error('Erro ao adicionar nota:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Erro interno do servidor'
+    });
+  }
+});
+
+// @route   DELETE /api/crm/leads/:id
+// @desc    Excluir lead (soft delete)
+// @access  Private
+router.delete('/leads/:id', [
+  auth,
+  param('id').isMongoId().withMessage('ID inválido')
+], handleValidationErrors, async (req, res) => {
+  try {
+    const lead = await Lead.findById(req.params.id);
+
+    if (!lead) {
+      return res.status(404).json({
+        success: false,
+        message: 'Lead não encontrado'
+      });
+    }
+
+    // Verificar permissão
+    if (lead.assignedTo.toString() !== req.user._id.toString()) {
+      return res.status(403).json({
+        success: false,
+        message: 'Acesso negado'
+      });
+    }
+
+    lead.status = 'inactive';
+    await lead.save();
+
+    res.json({
+      success: true,
+      message: 'Lead removido com sucesso'
+    });
+  } catch (error) {
+    console.error('Erro ao excluir lead:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Erro interno do servidor'
+    });
+  }
+});
+
+// @route   GET /api/crm/stats
+// @desc    Obter estatísticas do CRM
+// @access  Private
+router.get('/stats', auth, async (req, res) => {
+  try {
+    const { period = '30d', assignedTo } = req.query;
+    
+    // Calcular data de início baseado no período
+    const now = new Date();
+    let startDate = new Date();
+    
+    switch(period) {
+      case '7d':
+        startDate.setDate(now.getDate() - 7);
+        break;
+      case '30d':
+        startDate.setDate(now.getDate() - 30);
+        break;
+      case '90d':
+        startDate.setDate(now.getDate() - 90);
+        break;
+      default:
+        startDate.setDate(now.getDate() - 30);
+    }
+
+    const filters = {
+      assignedTo: assignedTo || req.user._id,
+      createdAt: { $gte: startDate }
+    };
+
+    // Estatísticas por estágio
+    const stageStats = await Lead.getStageStats(filters.assignedTo);
+    
+    // Funil de conversão
+    const conversionFunnel = await Lead.getConversionFunnel(startDate, now);
+    
+    // Estatísticas gerais
+    const [totalLeads, activeLeads, convertedLeads, totalValue] = await Promise.all([
+      Lead.countDocuments({ assignedTo: filters.assignedTo }),
+      Lead.countDocuments({ assignedTo: filters.assignedTo, status: 'active' }),
+      Lead.countDocuments({ assignedTo: filters.assignedTo, stage: 'closed_won' }),
+      Lead.aggregate([
+        { $match: { assignedTo: filters.assignedTo, stage: 'closed_won' } },
+        { $group: { _id: null, total: { $sum: '$estimatedValue' } } }
+      ])
+    ]);
+
+    // Taxa de conversão
+    const conversionRate = totalLeads > 0 ? (convertedLeads / totalLeads * 100) : 0;
+
+    res.json({
+      success: true,
+      data: {
+        overview: {
+          totalLeads,
+          activeLeads,
+          convertedLeads,
+          totalValue: totalValue[0]?.total || 0,
+          conversionRate: Math.round(conversionRate * 100) / 100
+        },
+        stageStats,
+        conversionFunnel,
+        period
+      }
+    });
+  } catch (error) {
+    console.error('Erro ao buscar estatísticas:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Erro interno do servidor'
+    });
+  }
+});
+
+// @route   POST /api/crm/leads/import/whatsapp
+// @desc    Importar lead do WhatsApp
+// @access  Private  
+router.post('/leads/import/whatsapp', [
+  auth,
+  body('whatsappNumber').trim().isLength({ min: 10, max: 20 }),
+  body('name').trim().isLength({ min: 2, max: 100 }),
+  body('conversationId').optional().isMongoId()
+], handleValidationErrors, async (req, res) => {
+  try {
+    const { whatsappNumber, name, conversationId } = req.body;
+
+    // Verificar se já existe
+    const existingLead = await Lead.findOne({ 
+      whatsappNumber,
+      status: { $ne: 'inactive' }
+    });
+
+    if (existingLead) {
+      return res.json({
+        success: true,
+        message: 'Lead já existe',
+        data: { lead: existingLead }
+      });
+    }
+
+    // Buscar contato relacionado
+    const contact = await Contact.findOne({ phone: whatsappNumber });
+
+    const leadData = {
+      name,
+      phone: whatsappNumber,
+      whatsappNumber,
+      source: 'whatsapp',
+      createdBy: req.user._id,
+      assignedTo: req.user._id,
+      stage: 'contacted'
+    };
+
+    if (contact) {
+      leadData.contactId = contact._id;
+      if (contact.email) leadData.email = contact.email;
+    }
+
+    if (conversationId) {
+      leadData.conversationId = conversationId;
+    }
+
+    const lead = new Lead(leadData);
+    lead.calculateLeadScore();
+    
+    lead.activities.push({
+      type: 'created',
+      description: 'Lead importado do WhatsApp',
+      performedBy: req.user._id
+    });
+
+    await lead.save();
+
+    res.status(201).json({
+      success: true,
+      message: 'Lead importado com sucesso',
+      data: { lead }
+    });
+  } catch (error) {
+    console.error('Erro ao importar lead:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Erro interno do servidor'
+    });
+  }
+});
+
+module.exports = router;

@@ -1,0 +1,44 @@
+{
+  "name": "grometzappia-server",
+  "version": "1.0.0",
+  "description": "Backend API for GrometZappIA WhatsApp Automation Platform",
+  "main": "index.js",
+  "scripts": {
+    "dev": "nodemon index.js",
+    "start": "node index.js",
+    "build": "echo 'Build completed'"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.0.0-rc.6",
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1",
+    "express": "^4.18.2",
+    "express-rate-limit": "^7.1.5",
+    "express-validator": "^7.0.1",
+    "groq-js": "^1.20.0",
+    "groq-sdk": "^0.34.0",
+    "helmet": "^7.1.0",
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^8.0.0",
+    "multer": "^1.4.5-lts.1",
+    "node-cron": "^3.0.3",
+    "nodemailer": "^7.0.10",
+    "openai": "^4.104.0",
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.7.4",
+    "winston": "^3.11.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.2"
+  },
+  "keywords": [
+    "express",
+    "api",
+    "whatsapp",
+    "automation",
+    "mongodb"
+  ],
+  "author": "GrometZappIA Team",
+  "license": "MIT"
+}

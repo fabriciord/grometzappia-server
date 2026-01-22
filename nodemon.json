@@ -1,0 +1,18 @@
+{
+  "watch": [
+    "index.js",
+    "models",
+    "routes",
+    "services",
+    "middleware",
+    "utils"
+  ],
+  "ignore": [
+    "auth_sessions/**",
+    "logs/**",
+    "*.log",
+    "node_modules/**"
+  ],
+  "ext": "js,json",
+  "delay": "1000"
+}

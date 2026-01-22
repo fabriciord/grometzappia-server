@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Teste Socket.IO - GrometZappIA</title>
+    <script src="https://cdn.socket.io/4.7.4/socket.io.min.js"></script>
+</head>
+<body>
+    <h1>Teste de Conexão Socket.IO</h1>
+    <div id="status">Conectando...</div>
+    <div id="logs" style="font-family: monospace; white-space: pre; background: #f5f5f5; padding: 20px; margin-top: 20px;"></div>
+    
+    <script>
+        const logs = document.getElementById('logs');
+        const status = document.getElementById('status');
+        
+        function log(msg) {
+            console.log(msg);
+            logs.textContent += msg + '\n';
+            logs.scrollTop = logs.scrollHeight;
+        }
+        
+        log('🚀 Iniciando teste de conexão Socket.IO...\n');
+        
+        // Pegar token do cookie (se estiver logado)
+        const tokenMatch = document.cookie.match(/token=([^;]+)/);
+        const token = tokenMatch ? tokenMatch[1] : null;
+        
+        if (!token) {
+            log('❌ Token não encontrado nos cookies!');
+            log('   Faça login primeiro em http://localhost:3000/login');
+            status.textContent = '❌ Não autenticado';
+            status.style.color = 'red';
+        } else {
+            log('✅ Token encontrado: ' + token.substring(0, 20) + '...');
+            
+            // Conectar
+            log('\n📡 Conectando ao servidor Socket.IO...');
+            const socket = io('http://localhost:5001', {
+                auth: { token },
+                transports: ['websocket', 'polling']
+            });
+            
+            socket.on('connect', () => {
+                log('✅ Conectado! Socket ID: ' + socket.id);
+                status.textContent = '✅ Conectado';
+                status.style.color = 'green';
+                
+                // Autenticar
+                log('\n🔐 Enviando autenticação...');
+                const userString = document.cookie.match(/user=([^;]+)/);
+                if (userString) {
+                    try {
+                        const user = JSON.parse(decodeURIComponent(userString[1]));
+                        log('   UserId: ' + user._id);
+                        socket.emit('authenticate', {
+                            token: token,
+                            userId: user._id
+                        });
+                    } catch (e) {
+                        log('❌ Erro ao parsear usuário: ' + e.message);
+                    }
+                }
+            });
+            
+            socket.on('authenticated', (data) => {
+                log('✅ Autenticado com sucesso!');
+                log(JSON.stringify(data, null, 2));
+                
+                // Tentar entrar na conversação de teste
+                const conversationId = '69081b1b3b39ee6b6d34b185';
+                log('\n📱 Tentando entrar na conversa: ' + conversationId);
+                socket.emit('join_conversation', conversationId);
+            });
+            
+            socket.on('joined_conversation', (data) => {
+                log('✅ Entrou na conversa com sucesso!');
+                log(JSON.stringify(data, null, 2));
+                log('\n👂 Aguardando mensagens...');
+                log('   Envie uma mensagem pelo WhatsApp para testar!');
+            });
+            
+            socket.on('new_message', (data) => {
+                log('\n📨 NOVA MENSAGEM RECEBIDA!');
+                log(JSON.stringify(data, null, 2));
+            });
+            
+            socket.on('authentication_error', (data) => {
+                log('❌ Erro de autenticação:');
+                log(JSON.stringify(data, null, 2));
+                status.textContent = '❌ Erro de autenticação';
+                status.style.color = 'red';
+            });
+            
+            socket.on('disconnect', (reason) => {
+                log('\n❌ Desconectado: ' + reason);
+                status.textContent = '❌ Desconectado';
+                status.style.color = 'red';
+            });
+            
+            socket.on('connect_error', (error) => {
+                log('\n❌ Erro de conexão: ' + error.message);
+                status.textContent = '❌ Erro de conexão';
+                status.style.color = 'red';
+            });
+            
+            socket.onAny((event, ...args) => {
+                if (!['connect', 'authenticated', 'joined_conversation', 'new_message'].includes(event)) {
+                    log('\n📡 Evento recebido: ' + event);
+                    log(JSON.stringify(args, null, 2));
+                }
+            });
+        }
+    </script>
+</body>
+</html>
